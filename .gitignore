@@ -1,0 +1,7 @@
+node_modules/
+*.log
+state.json
+reaper.json
+logs/
+.DS_Store
+Thumbs.db

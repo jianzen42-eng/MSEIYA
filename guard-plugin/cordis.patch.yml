@@ -1,0 +1,3 @@
+- insert:
+    - id: rescue-guard
+      name: '@local/dsh-rescue-guard'

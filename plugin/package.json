@@ -1,0 +1,24 @@
+{
+  "name": "@local/dsh-rescue-local",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "One-click browser fallback: opens this app's Web UI in the system browser, or the standalone rescue instance when the app is broken.",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "client.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg"],
+  "dependencies": {
+    "@deepseek-ai/dsh-tools": "^0.2.2-rc.3"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  }
+}

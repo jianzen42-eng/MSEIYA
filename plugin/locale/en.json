@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Rescue web entry",
+    "description": "Adds a sidebar button that opens this app in a browser, and falls back to a standalone rescue copy when the app itself is broken.",
+    "detail": "docs/DETAIL.md"
+  }
+}

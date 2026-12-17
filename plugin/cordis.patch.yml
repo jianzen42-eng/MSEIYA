@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-rescue-local
+      name: '@local/dsh-rescue-local'

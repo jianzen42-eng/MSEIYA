@@ -1,0 +1,19 @@
+{
+  "name": "@local/dsh-rescue-guard",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Exits the rescue web instance shortly after its last browser tab closes.",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "files": ["index.js", "client.js", "cordis.patch.yml"],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  }
+}
