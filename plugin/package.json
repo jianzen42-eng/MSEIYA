@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-rescue-local",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "One-click browser fallback: opens this app's Web UI in the system browser, or the standalone rescue instance when the app is broken.",
