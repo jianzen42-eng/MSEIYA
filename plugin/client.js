@@ -1,11 +1,4 @@
-/**
- * Browser half: one button beside Settings at the sidebar foot.
- *
- * Click → POST `/rescue/open?launch=1` → the Host process starts the system
- * browser itself. Going through the Host avoids depending on how the Electron
- * window handles `window.open`, which is what made an earlier version look dead.
- * If the request never lands, the button falls back to `window.open`.
- */
+/** Authenticated POST only. Never navigate to a credential-bearing redirect. */
 window.__ModuleLoader__.load({
   id: '@local/dsh-rescue-local',
   factory(require) {
@@ -33,7 +26,7 @@ window.__ModuleLoader__.load({
 .dsh-rescue-btn[data-state="fail"] { color: var(--dsw-alias-state-error-primary); }
 `
 
-    const LABELS = { idle: '在浏览器打开', busy: '打开中', done: '已打开', fail: '没打开' }
+    const LABELS = { idle: '在浏览器打开', busy: '打开中', done: '已请求浏览器打开', fail: '失败，请用桌面应急版' }
 
     function RescueButton(props) {
       const wide = props?.wide !== false
@@ -48,16 +41,10 @@ window.__ModuleLoader__.load({
         if (state === 'busy') return
         setState('busy')
         try {
-          const response = await fetch('/rescue/open?mode=self&launch=1', { method: 'POST' })
-          settle(response.ok ? 'done' : 'fail')
+          const response = await fetch('/rescue/open?mode=self&launch=1', { method: 'POST', credentials: 'same-origin', redirect: 'error', cache: 'no-store' })
+          settle(response.status === 204 ? 'done' : 'fail')
         } catch {
-          // 主机没收到请求时，退回浏览器自己的弹窗路径。
-          try {
-            window.open('/rescue/open?mode=self', '_blank', 'noopener')
-            settle('done')
-          } catch {
-            settle('fail')
-          }
+          settle('fail')
         }
       }
 
@@ -70,7 +57,7 @@ window.__ModuleLoader__.load({
           'data-wide': String(wide),
           'data-state': state,
           title: '用浏览器打开这个应用（应用本身坏了就用桌面的 DSH 应急版）',
-          'aria-label': '用浏览器打开应急版',
+          'aria-label': '用浏览器打开当前应用',
           onClick: open,
         },
         h('svg', {

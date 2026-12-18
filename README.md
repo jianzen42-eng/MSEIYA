@@ -1,5 +1,7 @@
 # DSH Rescue
 
+**MSEIYA 1.1.1** 与 `1.1.1-rc.2` 的运行代码相同。已使用 RC2 的用户可继续使用现有安装。首次安装请先双击 `verify.cmd`，再按下方说明安装。测试范围见 [Windows 验收说明](WINDOWS-CHECK.md)。
+
 > **DeepSeek Harness 更新炸了，也能接着干活。**
 > 一份独立于桌面端的应急副本：一键用浏览器打开、共用你的会话、用完关标签页就自己退出。
 
@@ -17,7 +19,7 @@ DSH 更新是原地覆盖的，插件生态又还在快速变化。更新完一�
 |---|---|---|
 | 应用正常，只想在浏览器里干活 | 侧栏「在浏览器打开」 | 用默认浏览器打开**同一个应用**（同一进程、同一批会话） |
 | 应用更新坏了 / 窗口打不开 | 桌面「DSH 应急版」 | 启动**另一份独立安装**的 DSH，在浏览器里继续 |
-| 修完了 | 关掉浏览器标签页 | 约 **15 秒**后应急实例自动退出，释放会话锁（正在跑任务时会等任务结束） |
+| 修完了 | 关掉浏览器标签页 | 空闲时约 **15 秒**后退出。运行中的任务默认最多额外等待 30 分钟 |
 
 两份 DSH 共用 `~/.dsh`：工作区、历史会话、登录凭据都在，打开应急版看到的就是你平时那批东西（干净的 `rescue` 配置档，不含第三方插件）。
 
@@ -59,12 +61,12 @@ DSH 桌面端是原地更新的，升级后常常出现：
 
 | 组件 | 状态 |
 |---|---|
-| DSH **0.2.x**（当前桌面端 0.2.2-rc.5） | 支持。侧栏按钮使用 `connection.authenticatedUrl()` |
-| DSH **0.3.x**（0.3.0-rc.3 起） | 支持。`authenticatedUrl()` 已移除，改为监听 `webserver/entry-url` 捕获带签名的入口 URL；所有本机路由声明 `auth: 'anonymous'`（旧版忽略该字段）。已按 0.3.0-rc.3 源码接口实现并有模拟测试，**尚未在 0.3 桌面端上做真机端到端验证** |
+| DSH 0.2.2-rc.3 / rc.5 | 通过 `connection.admit()` 校验身份，用 `connection.authenticatedUrl()` 生成本机入口。已核对源码并做接口模拟 |
+| DSH 0.3.0-rc.3 | 指定 `auth: 'required'`，校验 owner 身份，点击时调用 `ctx.emit(ctx.webServer, 'webserver/entry-url', base, entries)` 获取新入口。已核对源码并做接口模拟 |
 | Node.js | 以所安装 dsh 版本的 `engines.node` 为准；安装器会读取并校验。默认版本的 0.2.2-rc.3 要求 `>=24.9.0`；0.3.0-rc.3 要求 `^24.22.3 \|\| >=26.13.1` |
 | 平台 | Windows 10 / 11 x64 |
 
-默认安装的应急副本固定为**已验证版本** `@deepseek-ai/dsh@0.2.2-rc.3`，不再默认装 `latest`。需要其他版本用 `--version`。
+默认安装的应急副本沿用上游固定版本 `@deepseek-ai/dsh@0.2.2-rc.3`，不再默认装 `latest`。需要其他版本用 `--version`。
 
 ## 安装
 
@@ -74,7 +76,27 @@ DSH 桌面端是原地更新的，升级后常常出现：
 - Node.js（满足所安装 dsh 版本的 `engines.node`，默认 `0.2.2-rc.3` 需要 **≥ 24.9.0**，带 npm）
 - DeepSeek Harness 桌面端
 
-### 步骤
+### 从 1.1.1 候选版更新
+
+先把新压缩包解压到单独的文件夹，不要直接解压到安装目录。双击新版 `verify.cmd`，确认全部通过后再更新。旧验收工具以对应候选版的文件为准。升级后请直接检查桌面插件和 Guard 的版本号。
+
+默认安装且已有独立 CLI、快捷方式和计划任务时，先等所有任务完成，关闭 DSH 桌面端和应急网页，确认应急实例已经退出。若巡检已启动应急实例，请在确认没有进行中的任务后用 `node $ctl stop` 停止，再重新核对状态。手动停止将暂停自动启动，直到下次手动启动应急版。在解压目录打开 PowerShell，先备份再更新。每条命令都应成功后再继续。
+
+```powershell
+$root = "$env:LOCALAPPDATA\DshRescue"
+node "$root\bin\rescue.mjs" status
+# 检查 desktopRunning 和 rescueRunning 都为 false
+node "$root\bin\rescue.mjs" backup
+node .\install.mjs --no-task --no-shortcut
+(Get-Content -Raw "$root\plugin\package.json" | ConvertFrom-Json).version
+(Get-Content -Raw "$root\guard-plugin\package.json" | ConvertFrom-Json).version
+```
+
+更新后两处都应显示 `1.1.1`。再打开桌面端，检查侧栏和浏览器。该命令会复用已有 CLI，重新写入应急配置中的 Guard 注册信息，不重建快捷方式和计划任务。自定义安装请替换上面的路径，并在安装命令后加 `--data-dir "$root"`。如需退回此前的候选版，确认两端均已退出后，在保留的对应版本解压目录运行同一条安装命令。
+
+安装器将浏览器打开逻辑写入控制器与桌面插件的入口。源码仍保留 `plugin/browser.mjs`。从 rc.1 更新时，只有安装清单有效、该文件内容与原版一致且不属于链接时才清理它。自行修改过的同名文件会保留。以后再使用 1.1.0 原版安装器回退时，它可以覆盖这两个入口。
+
+### 首次安装步骤
 
 1. 下载或 clone 本仓库。
 2. 在仓库目录运行：
@@ -121,24 +143,51 @@ node install.mjs --data-dir D:\DshRescue :: 换个安装目录（插件通过 ~/
 - **应用坏了 / 打不开**：双击桌面「DSH 应急版」，等约 10 秒，浏览器自动打开应急版。
 - **修完了**：直接关掉浏览器标签页。约 **15 秒**后应急实例自动退出、释放会话锁。
   - 如果还有 AI 任务在跑，守卫会等任务结束（最多 30 分钟）再退出。
-  - 刷新页面不会误杀：同一标签页用同一个会话内 id 重新心跳，落在宽限期内即取消退出。
+  - 每个页面使用独立 ID。刷新后新页面在宽限期内恢复心跳，就会取消退出并重置任务等待计时。
 - 在应急版里对话时，不要同时在桌面端打开同一条会话（会话是独占的）。
 
-## 自动收尾是怎么工作的
+## 关页后的行为
 
-- 页面开着时，守卫插件每 5 秒向应急实例报一次心跳；
-- 关标签页时页面通过 `sendBeacon` 发送告别信号；
-- 最后一个标签离开后，守卫等 15 秒宽限期（若还有 `running` 状态的 agent 任务则继续等），然后应急实例自己退出；
-- 刷新页面：旧页告别、新页在 1～2 秒内用同一个 id 重新报到，不会退出。
+打开页面后，守卫每 5 秒接收一次心跳。`pagehide` 时页面发送告别信号。如果浏览器崩溃，没有发出告别信号，心跳失效需要约 10 分钟。后台冻结的页面也可能超过这个时间。
 
-兜底：计划任务 `DshRescueReaper` 每分钟运行 `rescue.mjs reap`：
+最后一个页面离开后，Guard 检查 Agent 状态。空闲时等待 15 秒，再调用 `whenIdle()` 确认后台维护也已完成。若 Agent 正在运行，默认最多等 30 分钟，再开始 15 秒倒计时。仍在运行的任务届时可能中断。要延长上限，在启动应急版之前把环境变量 `DSH_RESCUE_GUARD_MAX_TASK_WAIT_MS` 设为所需毫秒数，例如两小时为 `7200000`。刷新或重连会重置计时。
 
-- 桌面端在运行、应急实例连续 2 分钟没有任何浏览器连接 → 自动关闭；
-- 桌面端不在：应急实例闲置 30 分钟 → 自动关闭；之后进入 **60 分钟冷却**，不会在同一轮巡检或紧接着被自动拉起；
-- 桌面端连续消失 5 分钟 → 自动拉起应急实例（不打开浏览器）；
-- 自动拉起可用环境变量 `DSH_RESCUE_AUTOSTART=0` 关闭，或在 `reaper.json` 里写 `"autoStart": false`。
+`DshRescueReaper` 每分钟巡检一次。桌面端在运行且两分钟无人连接，或桌面端消失且应急版闲置 30 分钟时，巡检向本次启动的 Guard 写入一份短时有效的检查请求。Guard 决定是否退出。无法读取任务状态或 Guard 失效时，进程可能继续保留。此时确认任务已结束，再手动停止。
 
-> 注意：如果应急版里还有对话正在跑，关闭标签页会等任务结束后再退出。极端卡死的任务最多等 30 分钟（可用 `DSH_RESCUE_GUARD_MAX_TASK_WAIT_MS` 调整）。
+桌面端连续消失 5 分钟后，默认会自动启动应急实例。Guard 正常自动退出后，桌面端仍然缺席时进入 60 分钟冷却。桌面端返回即清除冷却。手动 `stop` 会暂停自动启动，直到下一次手动 `start` 或 `open`。要长期禁用自动启动，设 `DSH_RESCUE_AUTOSTART=0` 或在 `reaper.json` 中设置 `"autoStart": false`。
+
+## 应急配置备份
+
+默认安装完成后，在 PowerShell 运行以下命令。自定义安装时将第一行替换为对应控制器路径。
+
+```powershell
+$ctl = "$env:LOCALAPPDATA\DshRescue\bin\rescue.mjs"
+node $ctl backup
+```
+
+备份命令会打印文件名。将下方文件名替换成实际值，再按需校验或恢复。
+
+```powershell
+node $ctl verify-backup profile-实际编号.json
+# 仅在需要恢复时使用。先保存工作并等待正在运行的任务完成。
+node $ctl stop
+node $ctl restore profile-实际编号.json
+node $ctl open
+```
+
+只处理 `~/.dsh/profiles/rescue/package.json`。快照在安装目录的 `profile-backups`，包含原文和 SHA-256 校验值。校验可发现意外损坏，无法鉴别遭恶意替换的文件，请只用自己的备份。恢复前自动保留现有文件原文，文件名以 `before-restore-` 开头。即便旧 JSON 已损坏也会保留原文。卸载保留备份。此功能不备份共享的会话、登录数据或完整的桌面端配置。
+
+### 撤销一次配置恢复
+
+`verify-backup` 和 `restore` 都可直接使用恢复时打印的 `before-restore-实际编号.json`，包括 rc.1 生成的有效副本。请使用完整文件名，不要传入路径。先确认任务结束、应急实例已停止。
+
+```powershell
+node $ctl verify-backup before-restore-实际编号.json
+# 只有校验通过且确实要撤销时才执行下一行
+node $ctl restore before-restore-实际编号.json
+```
+
+撤销前也会保留当前文件。文件名和备份类型必须匹配。损坏的 JSON、缺少 Guard 的配置或校验失败的副本均不能恢复，当前配置保持不变。
 
 ## 应急副本的更新与回滚
 
@@ -159,23 +208,24 @@ node uninstall.mjs --purge    :: 按安装清单删除文件，不递归删除�
 
 `--purge` 只会删除安装清单 `.dsh-rescue-install.json` 里列出的条目（`bin`、`cli`、`plugin`、`guard-plugin`、`logs`、`state.json`、`reaper.json`）；目录里其他文件会保留。缺少安装清单时会拒绝 `--purge`。目录/home/驱动器根目录会被拒绝清理。
 
+卸载前请先等待任务结束并退出手动启动的 watch。停止实例、核对及移除计划任务、核对及移除快捷方式中的任一步失败，程序返回非零退出码并中止后续清理。已完成的步骤不会自动撤销。
+
 另外请在 DSH 的插件页停用/移除「应急版入口」；如不再需要，可删除 `%USERPROFILE%\.dsh\profiles\rescue`。
 
 ## 安全说明
 
-- 应急实例监听 `127.0.0.1` 的 55800 起端口；`/rescue/open`、`/rescue-guard/*` 是本机回环匿名路由。
-- 带 token 的启动 URL 仍会写入 `state.json`（`rescue_web`/复用实例需要），并收紧为当前用户权限；我们的日志（`rescue.log`、`plugin.log`）已脱敏，不再记录 token。
-- dsh 自身打印到 `logs\web-*.log` 的启动行含 token；该目录权限已收紧到当前用户，旧日志最多保留最近 20 份。
-- 不会把本机端口暴露到非回环地址，请不要把本机端口转发到不可信网络。
+- `/rescue/open`、`/rescue-guard/*` 只接受本机已认证 owner 的 POST。打开请求成功时宿主将登录入口交给默认浏览器，HTTP 仅返回 204。旧版 GET 和跳转方式已移除。成功交给系统不能证明页面已加载。
+- 新写的 `state.json`、`status` 输出不包含登录 URL。DSH 自己输出的 `logs\web-*.log` 仍含登录凭据，禁止公开分享。启动前若无法收紧日志目录权限会停止启动。安装升级前请妥善处理旧状态及日志。
+- 进程退出前核对 PID、监听端口、命令行和进程创建时间。某个 PID 在同一轮中有一次核验失败就不会再次尝试结束它。手动停止会强制结束通过校验的进程树，请先等任务完成。
 
 ## 开发与测试
 
 ```bat
-node --check install.mjs
-node --test tests/rescue.test.mjs tests/guard.test.mjs tests/plugin.test.mjs tests/install-uninstall.test.mjs
+npm run check
+npm test
 ```
 
-测试覆盖：token 脱敏、模型/身份校验（PID 复用拒绝终止）、启动锁与并发启动合并、端口冲突自动换端口、停止失败保留状态、孤儿状态恢复、自动关闭冷却、心跳/刷新/任务保护、DSH 0.3 认证路径模拟、卸载清单保护、Node 版本范围校验。GitHub Actions 的 Windows CI 会运行同一组测试。
+可直接在 Windows 双击 `verify.cmd`。测试使用临时目录和模拟 DSH 服务。非 Windows 系统会跳过需要 Windows 原生命令的 8 项。真机验收请参阅 [WINDOWS-CHECK.md](WINDOWS-CHECK.md)。
 
 ## 文件结构
 
@@ -197,9 +247,9 @@ node --test tests/rescue.test.mjs tests/guard.test.mjs tests/plugin.test.mjs tes
 ## 已知限制
 
 - 应急副本用的是 `rescue` 配置档，**没有**桌面端装的第三方插件；模型会话、文件读写、命令执行等核心能力都在（模型供应商和凭据来自共享的 `~/.dsh`）。
-- 应急副本和桌面端共享同一个 `~/.dsh`：如果坏的是 `~/.dsh` 本身（配置损坏、凭据失效），应急版也会受影响；本版本**没有**配置备份/恢复模式。
+- 应急副本和桌面端共享同一个 `~/.dsh`：如果坏的是 `~/.dsh` 本身（配置损坏、凭据失效），应急版也会受影响；配置备份只覆盖 rescue 配置档的 package.json。
 - 应急副本与桌面端同时写 `~/.dsh/storages/workspace.json` 时，后写的会覆盖排序/标题（会话文件各自独立）；我们只对自身状态文件做原子写入，无法修改 dsh 核心的共享配置写入。
-- 浏览器被强制杀死等没有发出告别信号的情况由计划任务在 2～3 分钟内兜底回收。
+- 未收到告别信号时会等待约 10 分钟，之后再检查任务。未加载 Guard 时需手动确认状态。
 - 页面关闭/刷新使用浏览器生命周期事件；如果刷新耗时超过 15 秒，实例可能先退出，需要重新双击图标。
 - 版本较新且迭代快，DSH 的插件 API 可能变化；如遇不兼容请提 issue。
 

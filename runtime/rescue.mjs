@@ -2,7 +2,7 @@
 /**
  * DSH 应急版控制脚本。
  *
- * 用法：node rescue.mjs <open|start|stop|status|reap|watch>
+ * 用法：node rescue.mjs <open|start|stop|status|reap|watch|backup|verify-backup|restore>
  *   open   确保应急实例在跑，然后用默认浏览器打开它
  *   start  只启动，不开浏览器
  *   stop   停止应急实例
@@ -13,9 +13,11 @@
  * 应急实例 = 这份自带的 dsh（cli\）用 web 模板的 rescue 配置档启动，
  * 监听 127.0.0.1 的 55800 起的空闲端口，和 ~/.dsh 共用会话、工作区、凭据。
  */
+import { localEntry, openBrowser } from '../plugin/browser.mjs'
+import { createHash, randomUUID } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import {
-  appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync,
+  appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync,
   readdirSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs'
 import http from 'node:http'
@@ -58,26 +60,20 @@ function redactText(message) {
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1<redacted>')
 }
 
-/**
- * 在 Windows 上把文件/目录权限收紧到当前用户。失败时静默忽略。
- * 目录必须带 (OI)(CI)，否则之后新建的子文件会继承一个空 ACL。
- */
+/** Report failed ACL hardening without writing secrets or recursing into the logger. */
 function restrictFilePermissions(target, options = {}) {
-  try {
-    if (process.platform !== 'win32') return
-    const user = process.env.USERNAME
-    if (!user) return
-    if (options.directory) {
-      // 不要加 /T：递归清理会把已有子文件的继承 ACE 去掉却不给它们补授权。
-      spawnSync('icacls', [target, '/inheritance:r', '/grant:r', `${user}:(OI)(CI)F`, '/Q'], {
-        windowsHide: true, stdio: 'ignore', timeout: 15000,
-      })
-    } else {
-      spawnSync('icacls', [target, '/inheritance:r', '/grant:r', `${user}:F`, '/Q'], {
-        windowsHide: true, stdio: 'ignore', timeout: 5000,
-      })
-    }
-  } catch { /* 权限收紧只是加固 */ }
+  if (process.platform !== 'win32') return true
+  const user = process.env.USERNAME
+  const identity = process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\${user}` : user
+  const grant = options.directory ? '(OI)(CI)F' : 'F'
+  const result = user && spawnSync('icacls.exe', [target, '/inheritance:r', '/grant:r', `${identity}:${grant}`, '/Q'], {
+    windowsHide: true, stdio: 'ignore', timeout: 15000,
+  })
+  if (result?.status === 0) return true
+  const warning = '无法收紧文件权限，请检查 ACL：' + target
+  console.error('[rescue] ' + warning)
+  log(warning)
+  return false
 }
 
 function rotateIfNeeded(file) {
@@ -112,7 +108,9 @@ function pruneOldWebLogs(keep = WEB_LOG_KEEP) {
       .filter(Boolean)
       .sort((a, b) => b.mtime - a.mtime)
     for (const file of files.slice(keep)) {
-      try { rmSync(file.full, { force: true }) } catch { /* 仍被占用就下次再删 */ }
+      try {
+        for (const suffix of ['', '.reap', '.closed']) rmSync(file.full + suffix, { force: true })
+      } catch { /* 仍被占用就下次再删 */ }
     }
   } catch { /* 没有日志目录 */ }
 }
@@ -123,10 +121,12 @@ function readJson(file) {
 
 /** 原子写入 JSON，并收紧权限。 */
 function writeJsonAtomic(file, value) {
-  const tmp = `${file}.${process.pid}.tmp`
-  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
-  renameSync(tmp, file)
-  restrictFilePermissions(file)
+  const tmp = `${file}.${randomUUID()}.tmp`
+  try {
+    writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
+    restrictFilePermissions(tmp)
+    renameSync(tmp, file)
+  } finally { rmSync(tmp, { force: true }) }
 }
 
 function readState() {
@@ -134,23 +134,31 @@ function readState() {
 }
 
 function writeState(state) {
-  writeJsonAtomic(STATE_FILE, state)
+  // The token stays in the protected DSH launch log, never in a second file.
+  const { url, ...publicState } = state
+  writeJsonAtomic(STATE_FILE, publicState)
 }
 
 function clearState() {
-  try { rmSync(STATE_FILE, { force: true }) } catch { /* 不存在就算了 */ }
+  rmSync(STATE_FILE, { force: true })
 }
 
 function readReaper() {
-  return readJson(REAPER_FILE) || {}
+  if (!existsSync(REAPER_FILE)) return {}
+  const value = readJson(REAPER_FILE)
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    log('reaper.json 无法读取，暂停自动启动')
+    return { manualStop: true }
+  }
+  return value
 }
 
 function writeReaper(state) {
-  try { writeJsonAtomic(REAPER_FILE, state) } catch { /* 状态写不进去也不影响 */ }
+  writeJsonAtomic(REAPER_FILE, state)
 }
 
 function pidAlive(pid) {
-  if (typeof pid !== 'number' || pid <= 0) return false
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
   try {
     process.kill(pid, 0)
     return true
@@ -189,10 +197,10 @@ async function pickPort() {
   throw new Error(`端口 ${PORT_BASE}-${PORT_BASE + PORT_SPAN - 1} 全被占用`)
 }
 
-function openBrowser(url) {
-  // cmd 的 start 需要一个空标题参数，否则带引号的 URL 会被当成窗口标题。
-  const child = spawn('cmd', ['/c', 'start', '""', url], { detached: true, stdio: 'ignore', windowsHide: true })
-  child.unref()
+async function handoff(url, port) {
+  try { await openBrowser(url) } catch {
+    throw new Error(`系统未接受打开请求。请检查默认浏览器后重试，已有登录会话可访问 http://127.0.0.1:${port}/ 。`)
+  }
 }
 
 /** 等在日志里出现本次启动写入的 `dsh web: <url>` 那一行。 */
@@ -221,7 +229,7 @@ function logOfPort(port) {
   const candidates = []
   try {
     for (const name of readdirSync(LOGS)) {
-      if (name === `${prefix}.log` || name.startsWith(`${prefix}-`)) {
+      if (name === `${prefix}.log` || (name.startsWith(`${prefix}-`) && name.endsWith('.log'))) {
         const full = join(LOGS, name)
         try { candidates.push([statSync(full).mtimeMs, full]) } catch { /* 刚被清理 */ }
       }
@@ -241,19 +249,23 @@ function lastUrlInLog(logPath) {
   }
 }
 
-/** 谁在监听这个端口（netstat 的最后一列是 pid）。 */
-function pidListeningOn(port) {
+/** One Windows listener snapshot per scan. Failure is different from no listeners. */
+function listeners() {
   const result = spawnSync('netstat', ['-ano'], { encoding: 'utf8', windowsHide: true, timeout: 10000 })
-  if (typeof result.stdout !== 'string') return null
+  if (result.status !== 0 || !result.stdout?.trim()) throw new Error('无法读取 TCP 监听进程，保留状态')
+  const ports = new Map()
   for (const line of result.stdout.split('\n')) {
-    if (!line.includes('LISTENING')) continue
-    const columns = line.trim().split(/\s+/)
-    if (columns.length < 5) continue
-    if (!columns[1].endsWith(`:${port}`)) continue
-    const pid = Number(columns[columns.length - 1])
-    if (Number.isFinite(pid) && pid > 0) return pid
+    const match = line.trim().match(/^TCP\s+127\.0\.0\.1:(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$/i)
+    if (match) ports.set(Number(match[1]), Number(match[2]))
   }
-  return null
+  if (/\bTCP\b/i.test(result.stdout) && /\s0\.0\.0\.0:0\s/.test(result.stdout) && !/LISTENING/i.test(result.stdout)) {
+    throw new Error('无法识别系统返回的监听状态，拒绝继续')
+  }
+  return ports
+}
+
+function pidListeningOn(port) {
+  return listeners().get(port) ?? null
 }
 
 /** 带 token 的地址能不能真的打开（旧日志里的 token 早就作废，会返回 401）。 */
@@ -270,8 +282,7 @@ function tokenLive(url) {
 
 /** 通过 PowerShell 读取进程命令行与启动时间；读不到返回 null。 */
 function processInfo(pid) {
-  if (process.platform !== 'win32') return null
-  const script = `$ErrorActionPreference='SilentlyContinue'; ` +
+  const script = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference='SilentlyContinue'; ` +
     `$p = Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue; ` +
     `if ($null -ne $p) { $c = (Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}" -ErrorAction SilentlyContinue).CommandLine; ` +
     `[pscustomobject]@{ commandLine = [string]$c; startTime = $p.StartTime.ToUniversalTime().ToString('o') } | ConvertTo-Json -Compress }`
@@ -282,43 +293,37 @@ function processInfo(pid) {
   try { return JSON.parse(result.stdout.trim()) } catch { return null }
 }
 
-/** 命令行是不是本应急副本的 dsh 进程。 */
+/** Match the actual CLI argument, not a partial path in an unrelated command. */
 function isRescueCommandLine(commandLine, { cliPath = CLI, port } = {}) {
-  if (typeof commandLine !== 'string' || commandLine === '') return false
-  const normalized = commandLine.replace(/\//g, '\\').toLowerCase()
-  if (!normalized.includes(cliPath.replace(/\//g, '\\').toLowerCase())) return false
-  if (!/--profile\s+rescue\b/.test(normalized)) return false
-  if (port !== undefined && !new RegExp(`--port\\s+${Number(port)}\\b`).test(normalized)) return false
-  return true
+  if (typeof commandLine !== 'string') return false
+  const args = [...commandLine.matchAll(/"([^"]*)"|([^\s"]+)/g)].map(m => m[1] ?? m[2])
+  const normalize = path => path.replaceAll('/', '\\').toLowerCase()
+  if (args.length !== 7 || normalize(args[1]) !== normalize(cliPath)) return false
+  return args[2] === '--profile' && args[3] === PROFILE && args[4] === '--no-open'
+    && args[5] === '--port' && /^\d+$/.test(args[6]) && (port === undefined || String(port) === args[6])
 }
 
-/**
- * 停止前的身份核验：pid 活着、该端口的监听者就是它、命令行是本应急副本的 dsh，
- * 且进程启动时间与记录的 startedAt 对得上（允许启动耗时误差）。
- */
-function verifyRescueProcess(pid, { port, startedAt, cliPath = CLI } = {}) {
+function verifyRescueProcess(pid, { port, startedAt, processStartedAt, launchedAt, cliPath = CLI } = {}) {
   if (!pidAlive(pid)) return { ok: false, reason: 'process-not-running' }
-  if (port !== undefined) {
-    const listener = pidListeningOn(port)
-    if (listener === null) return { ok: false, reason: 'port-not-listening' }
-    if (listener !== pid) return { ok: false, reason: 'port-owned-by-other-process' }
-  }
+  if (!Number.isInteger(port) || pidListeningOn(port) !== pid) return { ok: false, reason: 'port-owner-mismatch' }
   const info = processInfo(pid)
-  if (info === null || !info.commandLine) return { ok: false, reason: 'identity-unavailable' }
-  if (!isRescueCommandLine(info.commandLine, { cliPath, port })) {
-    return { ok: false, reason: 'command-line-mismatch' }
-  }
-  if (startedAt && info.startTime) {
+  const actual = Date.parse(info?.startTime)
+  if (!info?.commandLine || !Number.isFinite(actual)) return { ok: false, reason: 'identity-unavailable' }
+  if (!isRescueCommandLine(info.commandLine, { cliPath, port })) return { ok: false, reason: 'command-line-mismatch' }
+  // New state preserves the full Windows timestamp. Legacy state used readiness time.
+  if (processStartedAt !== undefined) {
+    if (info.startTime !== processStartedAt || Date.parse(startedAt) !== actual) return { ok: false, reason: 'start-time-mismatch' }
+  } else if (launchedAt !== undefined) {
+    if (!Number.isFinite(launchedAt) || actual < launchedAt - 2000 || actual > launchedAt + 15000) {
+      return { ok: false, reason: 'start-time-mismatch' }
+    }
+  } else {
     const expected = Date.parse(startedAt)
-    const actual = Date.parse(info.startTime)
-    if (Number.isFinite(expected) && Number.isFinite(actual)) {
-      const tolerance = START_TIMEOUT_MS + 60000
-      if (actual > expected + 30000 || actual < expected - tolerance) {
-        return { ok: false, reason: 'start-time-mismatch' }
-      }
+    if (!Number.isFinite(expected) || actual > expected + 1000 || actual < expected - START_TIMEOUT_MS - 5000) {
+      return { ok: false, reason: 'start-time-mismatch' }
     }
   }
-  return { ok: true }
+  return { ok: true, startTime: info.startTime }
 }
 
 function killPid(pid) {
@@ -337,199 +342,212 @@ async function waitPidExit(pid, timeoutMs = 4000) {
   return !pidAlive(pid)
 }
 
-/**
- * 找一个已经在跑的应急实例——包括上次启动器半路被关掉、状态文件没写下来的那种。
- * URL 必须从该端口最新一份日志里取，并且用 token 实测能打开，避免拿到过期 token。
- */
+function logEvidence(port) {
+  const file = logOfPort(port)
+  const stamp = file.match(/web-\d+-(\d+)\.log$/)
+  if (!stamp) return null
+  return { file, launchedAt: Number(stamp[1]) }
+}
+
+function stateFor(pid, port, startTime) {
+  return { pid, port, startedAt: startTime, processStartedAt: startTime, cli: CLI, profile: PROFILE }
+}
+
 async function findRunning() {
-  for (let i = 0; i < PORT_SPAN; i += 1) {
-    const port = PORT_BASE + i
-    if (!await health(port)) continue
-    const logPath = logOfPort(port)
-    const url = lastUrlInLog(logPath)
-    if (url === null) continue
-    if (!await tokenLive(url)) continue
-    const pid = pidListeningOn(port)
-    if (pid === null) continue
-    const identity = verifyRescueProcess(pid, { port })
-    if (!identity.ok) continue
-    let startedAt = new Date().toISOString()
-    try { startedAt = new Date(statSync(logPath).mtimeMs).toISOString() } catch { /* 用当前时间 */ }
-    return { pid, port, url, startedAt, cli: CLI }
-  }
-  return null
-}
-
-function readStartLock() {
-  try {
-    const value = JSON.parse(readFileSync(START_LOCK, 'utf8'))
-    return value && typeof value.pid === 'number' ? value : null
-  } catch { return null }
-}
-
-function tryAcquireStartLock() {
-  try {
-    const fd = openSync(START_LOCK, 'wx')
-    try {
-      writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }), 'utf8')
-    } finally {
-      closeSync(fd)
+  const prior = readState()
+  const ports = listeners()
+  for (let port = PORT_BASE; port < PORT_BASE + PORT_SPAN; port++) {
+    const pid = ports.get(port)
+    if (!pid) continue
+    const evidence = logEvidence(port)
+    if (!evidence) continue
+    const current = prior?.pid === pid
+    if (current && prior.port !== port) throw new Error('已记录的实例端口无法核对，保留状态')
+    const verify = verifyRescueProcess(pid, current ? {
+      port, startedAt: prior.startedAt, processStartedAt: prior.processStartedAt,
+    } : { port, launchedAt: evidence.launchedAt })
+    if (!verify.ok) {
+      if (current || verify.reason === 'identity-unavailable') throw new Error('已知实例无法核验：' + verify.reason)
+      continue
     }
-    return true
-  } catch (error) {
-    if (error?.code !== 'EEXIST') throw error
-    return false
+    const url = localEntry(lastUrlInLog(evidence.file), `http://127.0.0.1:${port}/`)
+    if (!url || !await tokenLive(url)) throw new Error('已有实例的登录入口不可用，保留进程并停止重复启动')
+    return { ...stateFor(pid, port, verify.startTime), url }
   }
-}
-
-function releaseStartLock() {
-  try {
-    const lock = readStartLock()
-    if (lock === null || lock.pid === process.pid) rmSync(START_LOCK, { force: true })
-  } catch { /* 忽略 */ }
-}
-
-async function waitForReady(deadline) {
-  while (Date.now() < deadline) {
-    const state = readState()
-    if (state && pidAlive(state.pid) && await health(state.port)) return state
-    const found = await findRunning()
-    if (found) { writeState(found); return found }
-    await sleep(400)
-  }
+  if (prior && pidAlive(prior.pid)) throw new Error('已记录的进程仍存在但未能确认身份，请检查 status 和日志')
   return null
+}
+
+// Serialize start, stop and reap. The OS releases the pipe on crashes. Keeping
+// start.lock as a compatibility flag also handles an upgrade from 1.1.0.
+const lockKey = createHash('sha256').update(ROOT.toLowerCase()).digest('hex').slice(0, 32)
+const mutex = `\\\\.\\pipe\\dsh-rescue-${lockKey}`
+
+async function acquireStartLock() {
+  const deadline = Date.now() + START_TIMEOUT_MS + 5000
+  while (Date.now() < deadline) {
+    const server = process.platform === 'win32' ? net.createServer(socket => socket.destroy()) : null
+    try {
+      if (server) await new Promise((ok, reject) => {
+        server.once('error', reject)
+        server.listen(mutex, ok)
+      })
+    } catch (err) {
+      if (err.code !== 'EADDRINUSE' && err.code !== 'EACCES') throw err
+      await sleep(150)
+      continue
+    }
+    try {
+      if (existsSync(START_LOCK)) {
+        const old = readJson(START_LOCK)
+        const age = Date.now() - statSync(START_LOCK).mtimeMs
+        const valid = Number.isSafeInteger(old?.pid) && old.pid > 0 && Number.isFinite(old.createdAt)
+        const stale = valid
+          ? !pidAlive(old.pid) || Date.now() - old.createdAt > START_TIMEOUT_MS + 30000
+          : age > 1200
+        if (!stale) {
+          server?.close()
+          await sleep(150)
+          continue
+        }
+        rmSync(START_LOCK, { force: true })
+      }
+      const id = randomUUID()
+      writeFileSync(START_LOCK, JSON.stringify({ id, pid: process.pid, createdAt: Date.now() }), { flag: 'wx' })
+      return { server, id }
+    } catch (err) {
+      server?.close()
+      if (err.code !== 'EEXIST' && err.code !== 'ENOENT') throw err
+      await sleep(150)
+    }
+  }
+  throw new Error('等待启动或停止操作超时')
+}
+
+function releaseStartLock(lock) {
+  try {
+    if (readJson(START_LOCK)?.id === lock.id) rmSync(START_LOCK, { force: true })
+  } finally { lock.server?.close() }
+}
+
+async function serialized(work) {
+  const lock = await acquireStartLock()
+  try { return await work() } finally { releaseStartLock(lock) }
 }
 
 async function startServer({ browser = false } = {}) {
-  if (!tryAcquireStartLock()) {
-    // 另一个启动流程正在进行：等它就绪，复用同一个实例。
-    const ready = await waitForReady(Date.now() + START_TIMEOUT_MS)
-    if (ready) {
-      log(`等待并发启动完成，复用端口 ${ready.port}`)
-      if (browser) openBrowser(ready.url)
-      return ready
+  return serialized(async () => {
+    const state = await startLocked()
+    const r = readReaper()
+    if (r.manualStop) {
+      delete r.manualStop
+      writeReaper(r)
     }
-    const lock = readStartLock()
-    if (lock && (!pidAlive(lock.pid) || Date.now() - (lock.createdAt || 0) > START_TIMEOUT_MS + 30000)) {
-      rmSync(START_LOCK, { force: true })
-    }
-    throw new Error('另一个启动流程正在进行，等待就绪超时')
-  }
-  try {
-    const found = await findRunning()
-    if (found) {
-      writeState(found)
-      log(`复用已在运行的应急实例：端口 ${found.port}`)
-      if (browser) openBrowser(found.url)
-      return found
-    }
-    clearState()
-    mkdirSync(LOGS, { recursive: true })
-    pruneOldWebLogs()
-    // web-*.log 里有 dsh 自己打印的带 token 的启动 URL，目录权限收紧到当前用户。
-    restrictFilePermissions(LOGS, { directory: true })
-
-    const port = await pickPort()
-    // 每次启动一个独立日志，避免读到上一次运行留下的 URL。
-    const logPath = join(LOGS, `web-${port}-${Date.now()}.log`)
-    const fd = openSync(logPath, 'a')
-    log(`启动应急实例：端口 ${port}`)
-    console.log(`[rescue] starting on port ${port} ...`)
-    const child = spawn(
-      process.execPath,
-      [CLI, '--profile', PROFILE, '--no-open', '--port', String(port)],
-      {
-        detached: true,
-        windowsHide: true,
-        stdio: ['ignore', fd, fd],
-        env: { ...process.env, DSH_HOME: HOME },
-      },
-    )
-    child.unref()
-    closeSync(fd)
-
-    const url = await waitForUrl(logPath, child.pid, 0)
-    if (!url) {
-      log('应急实例启动失败或超时')
-      try { spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }) } catch { /* 已经退出 */ }
-      throw new Error(`应急实例没有在 ${Math.round(START_TIMEOUT_MS / 1000)} 秒内就绪，详见 ${logPath}`)
-    }
-    const next = { pid: child.pid, port, url, startedAt: new Date().toISOString(), cli: CLI, profile: PROFILE }
-    writeState(next)
-    log(`应急实例就绪：端口 ${port}（pid ${child.pid}）`)
-    if (browser) openBrowser(url)
-    return next
-  } finally {
-    releaseStartLock()
-  }
+    if (browser) await handoff(state.url, state.port)
+    const { url, ...result } = state
+    return result
+  })
 }
 
-/**
- * 停止状态文件对应的实例；只有在身份核验通过、taskkill 成功且进程确实退出后才清除状态。
- * 返回 { stopped, alreadyStopped, reason }。
- */
-async function stopServer(options = {}) {
-  const state = options.state !== undefined ? options.state : readState()
-  if (!state) return { stopped: false, alreadyStopped: true, reason: 'no-state' }
-  if (!pidAlive(state.pid)) {
-    clearState()
-    return { stopped: false, alreadyStopped: true, reason: 'process-not-running' }
-  }
-  const verify = options.verify || verifyRescueProcess
-  const identity = verify(state.pid, { port: state.port, startedAt: state.startedAt, cliPath: state.cli || CLI })
-  if (!identity.ok) {
-    log(`拒绝停止 pid ${state.pid}：身份核验未通过（${identity.reason}），保留状态`)
-    return { stopped: false, alreadyStopped: false, reason: identity.reason }
-  }
-  const kill = options.kill || killPid
-  const waitExit = options.waitExit || waitPidExit
-  const killed = kill(state.pid)
-  const exited = await waitExit(state.pid, 4000)
-  if (!killed || !exited) {
-    log(`停止应急实例失败（pid ${state.pid}，taskkill=${killed}，exited=${exited}），保留状态`)
-    return { stopped: false, alreadyStopped: false, reason: 'kill-failed' }
+async function startLocked() {
+  const found = await findRunning()
+  if (found) {
+    writeState(found)
+    log(`复用已在运行的应急实例：端口 ${found.port}`)
+    return found
   }
   clearState()
+  mkdirSync(LOGS, { recursive: true, mode: 0o700 })
+  if (!restrictFilePermissions(LOGS, { directory: true })) throw new Error('无法保护含登录凭据的日志，未启动新实例')
+  const port = await pickPort()
+  const launchedAt = Date.now()
+  const logPath = join(LOGS, `web-${port}-${launchedAt}.log`)
+  const fd = openSync(logPath, 'ax', 0o600)
+  let child
+  try {
+    console.log(`[rescue] starting on port ${port} ...`)
+    child = spawn(process.execPath, [CLI, '--profile', PROFILE, '--no-open', '--port', String(port)], {
+      detached: true, windowsHide: true, stdio: ['ignore', fd, fd],
+      env: { ...process.env, DSH_HOME: HOME, DSH_RESCUE_REAP_FILE: logPath + '.reap' },
+    })
+    child.on('error', () => log('无法启动应急进程'))
+    child.unref()
+  } finally { closeSync(fd) }
+  const url = localEntry(await waitForUrl(logPath, child.pid, 0), `http://127.0.0.1:${port}/`)
+  if (!url) {
+    // Use the child handle only, never an unverified PID from a timeout.
+    if (child.exitCode === null) child.kill()
+    throw new Error(`应急实例未提供有效的本机入口，详见 ${logPath}`)
+  }
+  const identity = verifyRescueProcess(child.pid, { port, launchedAt })
+  if (!identity.ok) throw new Error('启动后无法核验进程，未打开浏览器：' + identity.reason)
+  const state = stateFor(child.pid, port, identity.startTime)
+  writeState(state)
+  pruneOldWebLogs()
+  log(`应急实例就绪：端口 ${port}（pid ${child.pid}）`)
+  return { ...state, url }
+}
+
+async function stopServer(options = {}) {
+  const { state = readState(), verify = verifyRescueProcess, kill = killPid, waitExit = waitPidExit, orphan = false } = options
+  if (!state) return { stopped: false, alreadyStopped: true, reason: 'no-state' }
+  if (!Number.isSafeInteger(state.pid) || state.pid <= 0 || !Number.isInteger(state.port)) {
+    return { stopped: false, alreadyStopped: false, reason: 'invalid-state' }
+  }
+  if (!pidAlive(state.pid)) {
+    if (!orphan) clearState()
+    return { stopped: false, alreadyStopped: true, reason: 'process-not-running' }
+  }
+  const identity = verify(state.pid, {
+    port: state.port, cliPath: CLI, startedAt: state.startedAt,
+    processStartedAt: state.processStartedAt, launchedAt: orphan ? state.launchedAt : undefined,
+  })
+  if (!identity.ok) {
+    log(`拒绝停止 pid ${state.pid}（${identity.reason}），保留状态`)
+    return { stopped: false, alreadyStopped: false, reason: identity.reason }
+  }
+  if (!kill(state.pid) || !await waitExit(state.pid, 4000)) {
+    log(`停止应急实例失败（pid ${state.pid}），保留状态`)
+    return { stopped: false, alreadyStopped: false, reason: 'kill-failed' }
+  }
+  if (!orphan) clearState()
   log(`已停止应急实例（pid ${state.pid}）`)
   return { stopped: true, alreadyStopped: false, reason: 'stopped' }
 }
 
-/**
- * 把所有应急实例都停掉：状态文件里那个，加上端口范围内还在应答的孤儿。
- * 孤儿同样要经过命令行身份核验才允许终止。
- */
 async function stopAll(options = {}) {
-  let stopped = 0
-  let failed = 0
-  const primary = await stopServer(options)
-  if (primary.stopped) stopped += 1
-  if (!primary.stopped && !primary.alreadyStopped) failed += 1
-  for (let i = 0; i < PORT_SPAN; i += 1) {
-    const port = PORT_BASE + i
-    const pid = pidListeningOn(port)
-    if (pid === null) continue
-    const hasOurLog = lastUrlInLog(logOfPort(port)) !== null
-    if (!hasOurLog) continue
-    if (primary.stopped && primary.reason === 'stopped') { /* 已停止的主实例也在这个端口上，下面会看到监听已消失 */ }
-    const identity = verifyRescueProcess(pid, { port, cliPath: CLI })
-    if (!identity.ok) {
-      log(`跳过端口 ${port} 上的 pid ${pid}：身份核验未通过（${identity.reason}）`)
-      continue
+  return serialized(async () => {
+    // Keep this durable even if this stop fails. Only an explicit start/open resets it.
+    writeReaper({ ...readReaper(), manualStop: true })
+    const state = readState()
+    const seen = new Set()
+    if (state) seen.add(state.pid)
+    const primary = await stopServer({ ...options, state })
+    let stopped = Number(primary.stopped)
+    let failed = Number(!primary.stopped && !primary.alreadyStopped)
+    const ports = (options.listeners ?? listeners)()
+    for (let port = PORT_BASE; port < PORT_BASE + PORT_SPAN; port++) {
+      const pid = ports.get(port)
+      if (!pid || seen.has(pid)) continue
+      const evidence = logEvidence(port)
+      if (!evidence) {
+        // Lost log means we cannot safely kill a possible rescue orphan or purge its files.
+        const info = processInfo(pid)
+        if (!info?.commandLine || isRescueCommandLine(info.commandLine, { port })) {
+          log(`端口 ${port} 进程归属或启动记录无法确认，保留文件`)
+          failed++
+        }
+        continue
+      }
+      seen.add(pid)
+      const result = await stopServer({ ...options, state: { pid, port, launchedAt: evidence.launchedAt }, orphan: true })
+      if (result.stopped) stopped++
+      else if (!result.alreadyStopped && result.reason !== 'command-line-mismatch') failed++
     }
-    const kill = options.kill || killPid
-    const waitExit = options.waitExit || waitPidExit
-    const killed = kill(pid)
-    const exited = await waitExit(pid, 4000)
-    if (killed && exited) {
-      log(`已停止孤儿实例（端口 ${port}，pid ${pid}）`)
-      stopped += 1
-    } else {
-      log(`停止孤儿实例失败（端口 ${port}，pid ${pid}，taskkill=${killed}，exited=${exited}）`)
-      failed += 1
-    }
-  }
-  return { stopped, failed }
+    return { stopped, failed }
+  })
 }
+
 
 /** ~/.dsh/sessions 里最近一次写入的时间。 */
 function lastSessionWrite() {
@@ -553,9 +571,9 @@ function lastSessionWrite() {
 /** 端口上的 ESTABLISHED 连接对（排除本进程自己的探测）。 */
 function establishedPairs(port) {
   const result = spawnSync('netstat', ['-ano'], { encoding: 'utf8', windowsHide: true, timeout: 10000 })
-  if (typeof result.stdout !== 'string') {
+  if (result.status !== 0 || !result.stdout?.trim()) {
     if (process.env.RESCUE_DEBUG === '1') log(`netstat 读不到输出：${result.error?.code ?? 'unknown'}`)
-    return new Set()
+    return null
   }
   const pairs = new Set()
   for (const line of result.stdout.split('\n')) {
@@ -592,92 +610,65 @@ function desktopRunning() {
 }
 
 function autoStartDisabled(r) {
-  return process.env.DSH_RESCUE_AUTOSTART === '0' || r.autoStart === false
+  return process.env.DSH_RESCUE_AUTOSTART === '0' || r.autoStart === false || r.manualStop === true
 }
 
-/**
- * 一次性巡检，供 Windows 计划任务每分钟调用一次。
- *  - 桌面端活着：应急实例连续 2 分钟没有任何浏览器连接 → 停掉（释放会话锁）。
- *  - 桌面端不在：按闲置 30 分钟规则收掉；桌面端连续消失 5 分钟 → 自动拉起应急实例。
- *  - 自动停止后进入冷却期（默认 60 分钟），避免同一轮或紧接着又自动拉起。
- */
+/** Reaper may request cleanup but never terminates an instance. */
 async function reapOnce(options = {}) {
-  const now = options.now ?? Date.now()
-  const r = readReaper()
-  r.lastRunAt = new Date(now).toISOString()
-  const desktop = options.desktop !== undefined ? options.desktop : desktopRunning()
-
-  let state = readState()
-  let running = false
-  let autoStopped = false
-
-  if (state !== null && pidAlive(state.pid)) {
-    // 先拍连接快照，再做 health 探测，避免把本次探测的连接算成"有人在用"。
-    const busy = establishedPairs(state.port).size > 0
-    running = await health(state.port)
-    if (!running) {
-      clearState()
-      state = null
-    } else {
-      if (busy) r.lastBusyAt = now
+  return serialized(async () => {
+    const now = options.now ?? Date.now()
+    const r = readReaper()
+    const desktop = options.desktop ?? desktopRunning()
+    const state = readState()
+    let running = false
+    r.lastRunAt = new Date(now).toISOString()
+    if (state && pidAlive(state.pid)) {
+      // On a transient failure retain ownership and do not start another copy.
+      running = true
+      const pairs = (options.connections ?? establishedPairs)(state.port)
+      if (pairs === null || pairs.size > 0) r.lastBusyAt = now
       const lastActive = Math.max(r.lastBusyAt || 0, Date.parse(state.startedAt) || 0)
-      let shouldStop = false
-      if (desktop && !busy && now - lastActive > QUIET_MS) {
-        log('桌面端在运行且应急版无人连接，自动关闭')
-        shouldStop = true
-      } else if (!desktop && !busy && now - Math.max(lastSessionWrite(), lastActive) > IDLE_MS) {
-        log('桌面端未运行且应急版闲置超时，自动关闭')
-        shouldStop = true
-      }
-      if (shouldStop) {
-        const result = await stopServer()
-        if (result.stopped || result.alreadyStopped) {
-          running = false
-          state = null
-          if (!desktop && result.stopped) {
-            autoStopped = true
-            r.cooldownUntil = now + COOLDOWN_MS
-            r.absentSince = now
-          }
+      const idle = desktop ? now - lastActive > QUIET_MS
+        : now - Math.max(lastSessionWrite(), lastActive) > IDLE_MS
+      if (idle && await (options.health ?? health)(state.port)) {
+        const identity = (options.verify ?? verifyRescueProcess)(state.pid, {
+          port: state.port, startedAt: state.startedAt, processStartedAt: state.processStartedAt,
+        })
+        const evidence = logEvidence(state.port)
+        if (identity.ok && evidence) {
+          writeJsonAtomic(evidence.file + '.reap', { pid: state.pid, at: Date.now() })
+          log('已请求 Guard 确认标签页及任务状态，巡检不会强制退出')
         }
       }
-    }
-  } else if (state !== null) {
-    clearState()
-    state = null
-  }
-
-  // 状态文件缺失/过期但端口上确实有应急实例：认领它，下一轮就能正常管。
-  if (!running && state === null && !autoStopped) {
-    const found = await findRunning()
-    if (found !== null) {
-      writeState(found)
-      running = true
-      state = found
-    }
-  }
-
-  if (r.lastBusyAt === undefined) r.lastBusyAt = 0
-  if (desktop) {
-    r.absentSince = null
-    r.cooldownUntil = 0
-  } else {
-    if (!r.absentSince) r.absentSince = now
-    const coolingDown = typeof r.cooldownUntil === 'number' && now < r.cooldownUntil
-    if (!running && !autoStopped && !autoStartDisabled(r) && !coolingDown
-        && now - r.absentSince >= AUTO_START_AFTER_MS) {
-      try {
-        log('桌面端已消失 5 分钟，自动拉起应急实例')
-        await startServer({ browser: false })
-        running = true
-      } catch (error) {
-        log(`自动拉起失败：${error?.message ?? error}`)
+    } else {
+      if (state) {
+        const previous = logEvidence(state.port)
+        const notice = previous && readJson(previous.file + '.closed')
+        clearState()
+        if (notice && notice.pid === state.pid) rmSync(previous.file + '.closed', { force: true })
+        if (!desktop && notice && notice.pid === state.pid) {
+          r.cooldownUntil = now + COOLDOWN_MS
+          r.absentSince = now
+        }
       }
-      r.absentSince = now
+      const found = await findRunning()
+      if (found) { writeState(found); running = true }
     }
-  }
-  writeReaper(r)
+    if (desktop) {
+      r.absentSince = null
+      r.cooldownUntil = 0
+    } else {
+      r.absentSince ??= now
+      if (!running && !autoStartDisabled(r) && !(r.cooldownUntil > now)
+          && now - r.absentSince >= AUTO_START_AFTER_MS) {
+        try { await startLocked() } catch (err) { log('自动启动失败：' + err.message) }
+        r.absentSince = now
+      }
+    }
+    writeReaper(r)
+  })
 }
+
 
 async function watch() {
   // 单实例：登录自启和手动启动同时发生时只留一个。
@@ -710,6 +701,74 @@ function versionOf(packageJsonPath) {
   return pkg && typeof pkg.version === 'string' ? pkg.version : null
 }
 
+const profileFile = join(HOME, 'profiles', PROFILE, 'package.json')
+const backupDir = join(ROOT, 'profile-backups')
+const digest = data => createHash('sha256').update(data).digest('hex')
+
+function validateProfile(text) {
+  let profile
+  try { profile = JSON.parse(text) } catch { throw new Error('应急配置不是有效的 JSON，拒绝使用') }
+  const bundles = profile?.dsh?.profile?.bundles
+  if (!Array.isArray(bundles) || !bundles.includes('@local/dsh-rescue-guard')) {
+    throw new Error('应急配置缺少 Guard，拒绝使用')
+  }
+}
+
+function saveSnapshot(text, kind) {
+  mkdirSync(backupDir, { recursive: true, mode: 0o700 })
+  if (lstatSync(backupDir).isSymbolicLink() || !restrictFilePermissions(backupDir, { directory: true })) {
+    throw new Error('无法保护备份目录')
+  }
+  const id = kind + '-' + randomUUID() + '.json'
+  writeJsonAtomic(join(backupDir, id), {
+    schema: 1, kind, createdAt: new Date().toISOString(), sha256: digest(text), text,
+  })
+  return id
+}
+
+function backupProfile() {
+  if (!lstatSync(profileFile).isFile()) throw new Error('应急配置不是普通文件')
+  const text = readFileSync(profileFile, 'utf8')
+  validateProfile(text)
+  return saveSnapshot(text, 'profile')
+}
+
+function readSnapshot(id) {
+  // Both explicit backups and undo copies use saveSnapshot(). Never accept a path.
+  const match = typeof id === 'string' && /^(profile|before-restore)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$/.exec(id)
+  if (!match) throw new Error('备份文件名无效')
+  const file = join(backupDir, id)
+  if (lstatSync(backupDir).isSymbolicLink() || !lstatSync(file).isFile()) throw new Error('备份路径无效')
+  const data = readJson(file)
+  if (data?.schema !== 1 || data.kind !== match[1] || typeof data.text !== 'string' || data.sha256 !== digest(data.text)) {
+    throw new Error('备份完整性校验失败')
+  }
+  validateProfile(data.text)
+  return data.text
+}
+
+async function restoreProfile(id, running = findRunning) {
+  return serialized(async () => {
+    const text = readSnapshot(id)
+    if (await running()) throw new Error('请先结束任务并停止应急版')
+    for (const dir of [join(HOME, 'profiles'), dirname(profileFile)]) {
+      if (!lstatSync(dir).isDirectory()) throw new Error('配置目录不可用或为目录链接')
+    }
+    let rollback = null
+    if (existsSync(profileFile)) {
+      if (!lstatSync(profileFile).isFile()) throw new Error('拒绝覆盖非普通配置文件')
+      rollback = saveSnapshot(readFileSync(profileFile, 'utf8'), 'before-restore')
+    }
+    const tmp = profileFile + '.' + randomUUID() + '.tmp'
+    try {
+      writeFileSync(tmp, text, { flag: 'wx', mode: 0o600 })
+      if (!restrictFilePermissions(tmp)) throw new Error('无法保护还原文件')
+      renameSync(tmp, profileFile)
+    } finally { rmSync(tmp, { force: true }) }
+    return rollback
+  })
+}
+
 function profileStatus() {
   const pkg = readJson(join(HOME, 'profiles', PROFILE, 'package.json'))
   const bundles = pkg?.dsh?.profile?.bundles
@@ -723,7 +782,8 @@ async function status() {
   const state = readState()
   const desktop = desktopRunning()
   // 进程还在但端口不应答，等于没在跑。
-  const alive = state !== null && pidAlive(state.pid) && await health(state.port)
+  const alive = state !== null && pidAlive(state.pid) && Number.isInteger(state.port) && await health(state.port)
+    && verifyRescueProcess(state.pid, { port: state.port, startedAt: state.startedAt, processStartedAt: state.processStartedAt }).ok
   const reaper = readReaper()
   return {
     desktopRunning: desktop,
@@ -734,6 +794,7 @@ async function status() {
     rescueVersion: versionOf(join(ROOT, 'cli', 'node_modules', '@deepseek-ai', 'dsh', 'package.json')),
     profile: profileStatus(),
     autoStartDisabled: autoStartDisabled(reaper),
+    manualStop: reaper.manualStop === true,
     cooldownUntil: reaper.cooldownUntil && reaper.cooldownUntil > Date.now()
       ? new Date(reaper.cooldownUntil).toISOString()
       : null,
@@ -745,7 +806,17 @@ async function status() {
 async function main() {
   const mode = process.argv[2] ?? 'open'
   try {
-    if (mode === 'open') {
+    if (mode === 'backup') {
+      console.log('已备份救援配置，文件名 ' + await serialized(backupProfile))
+    } else if (mode === 'verify-backup') {
+      readSnapshot(process.argv[3])
+      console.log('备份校验通过')
+    } else if (mode === 'restore') {
+      const rollback = await restoreProfile(process.argv[3])
+      console.log('已恢复救援配置。' + (rollback ? '恢复前原文保存在 ' + rollback : ''))
+    } else if (mode === 'launch') {
+      await startServer({ browser: true })
+    } else if (mode === 'open') {
       // 桌面端还活着的时候同时开第二个 DSH，会让两边的会话互相锁死。
       if (desktopRunning()) {
         console.log('[rescue] WARNING: the desktop app is running right now.')
@@ -755,13 +826,13 @@ async function main() {
       }
       console.log(`[rescue] starting (up to ${Math.round(START_TIMEOUT_MS / 1000)}s) ...`)
       const started = await startServer({ browser: true })
-      console.log(`[rescue] ready on port ${started.port}; browser opened`)
+      console.log(`[rescue] ready on port ${started.port}; request sent to default browser`)
     } else if (mode === 'start') {
       const started = await startServer({ browser: false })
       console.log(`应急实例已启动（端口 ${started.port}）`)
     } else if (mode === 'stop') {
       const result = await stopAll()
-      console.log(result.stopped > 0 ? `已停止 ${result.stopped} 个实例` : (result.failed > 0 ? '停止失败' : '本来就没在跑'))
+      console.log(`已停止 ${result.stopped} 个实例，失败 ${result.failed} 个；自动启动已暂停，手动 start/open 可恢复。`)
       if (result.failed > 0) process.exitCode = 1
     } else if (mode === 'status') {
       console.log(JSON.stringify(await status(), null, 2))
@@ -775,7 +846,7 @@ async function main() {
     }
   } catch (error) {
     log(`失败：${error?.message ?? error}`)
-    console.error(error?.message ?? error)
+    console.error(redactText(error?.message ?? error))
     process.exitCode = 1
   }
 }
@@ -785,7 +856,7 @@ export {
   redactText, pruneOldWebLogs, readState, writeState, clearState, readReaper, writeReaper,
   establishedPairs, isRescueCommandLine, verifyRescueProcess, stopServer, stopAll,
   reapOnce, startServer, status, desktopRunning, health, lastUrlInLog, logOfPort,
-  sleep, rotateIfNeeded, writeJsonAtomic, restrictFilePermissions,
+  backupProfile, readSnapshot, restoreProfile, acquireStartLock, releaseStartLock, sleep, rotateIfNeeded, writeJsonAtomic, restrictFilePermissions,
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

@@ -1,13 +1,13 @@
 {
   "name": "dsh-rescue",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "description": "Standalone rescue copy for DeepSeek Harness (Windows): one-click browser fallback when an update breaks the desktop app.",
   "type": "module",
   "scripts": {
     "install:win": "node install.mjs",
     "uninstall:win": "node uninstall.mjs",
-    "check": "node --check install.mjs && node --check uninstall.mjs && node --check runtime/rescue.mjs && node --check plugin/index.js && node --check plugin/client.js && node --check guard-plugin/index.js && node --check guard-plugin/client.js",
-    "test": "node --test tests/rescue.test.mjs tests/guard.test.mjs tests/plugin.test.mjs tests/install-uninstall.test.mjs"
+    "check": "node --check install.mjs && node --check uninstall.mjs && node --check runtime/rescue.mjs && node --check plugin/browser.mjs && node --check plugin/index.js && node --check plugin/client.js && node --check guard-plugin/index.js && node --check guard-plugin/client.js",
+    "test": "node --test tests/rescue.test.mjs tests/guard.test.mjs tests/plugin.test.mjs tests/install-uninstall.test.mjs tests/repair.test.mjs"
   }
 }

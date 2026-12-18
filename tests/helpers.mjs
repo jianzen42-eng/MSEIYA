@@ -14,6 +14,12 @@ export function makeTempRoot(prefix = 'dsh-rescue-test-') {
   const binDir = join(root, 'bin')
   mkdirSync(binDir, { recursive: true })
   copyFileSync(RESCUE_SRC, join(binDir, 'rescue.mjs'))
+  mkdirSync(join(root, 'plugin'))
+  copyFileSync(join(REPO, 'plugin', 'browser.mjs'), join(root, 'plugin', 'browser.mjs'))
+  mkdirSync(join(root, 'guard-plugin'))
+  for (const file of ['package.json', 'index.js']) {
+    copyFileSync(join(REPO, 'guard-plugin', file), join(root, 'guard-plugin', file))
+  }
   const libDir = join(root, 'cli', 'node_modules', '@deepseek-ai', 'dsh', 'lib')
   mkdirSync(libDir, { recursive: true })
   copyFileSync(FAKE_DSH_SRC, join(libDir, 'bin.js'))

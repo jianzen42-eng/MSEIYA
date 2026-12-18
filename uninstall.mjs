@@ -10,9 +10,9 @@
  * The `rescue` profile under ~/.dsh/profiles/rescue and the desktop plugin row are left alone.
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isSafeInstallPath } from './install.mjs'
 
@@ -60,78 +60,97 @@ function readPointer(dshHome) {
   } catch { return undefined }
 }
 
-function main() {
-  const argv = process.argv.slice(2)
-  const option = (name) => {
-    const index = argv.indexOf(name)
-    return index >= 0 ? argv[index + 1] : undefined
+// Discover by name, but never remove a different installation's task/shortcut.
+// Missing items are an idempotent success. Lookup failures are fatal.
+const removeTask = String.raw`
+$ErrorActionPreference = 'Stop'
+$name = $env:RESCUE_TASK
+$task = Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object { $_.TaskName -eq $name }
+if ($task) {
+  if ($task.Actions.Count -ne 1 -or $task.Actions[0].Arguments.Trim('"') -ne $env:RESCUE_VBS) {
+    throw 'Scheduled task belongs to a different installation'
   }
-  const dshHome = process.env.DSH_HOME ? resolve(process.env.DSH_HOME) : join(homedir(), '.dsh')
-  const dataDir = resolve(option('--data-dir') ?? readPointer(dshHome)
-    ?? join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'DshRescue'))
-  const shell = process.env.ComSpec ?? 'cmd.exe'
-  const run = (line) => spawnSync(shell, ['/d', '/s', '/c', line], { stdio: 'inherit' })
-  const purge = argv.includes('--purge')
-
-  console.log(`[rescue] 应急版目录：${dataDir}`)
-
-  if (purge) {
-    if (!isSafeInstallPath(dataDir)) {
-      console.error(`[rescue] 拒绝清理受保护的路径：${dataDir}`)
-      process.exit(1)
-    }
-    if (!readManifest(dataDir)) {
-      console.error(`[rescue] 没有找到有效的安装清单（${MANIFEST_NAME}），拒绝 --purge，避免误删其他文件。`)
-      process.exit(1)
-    }
-  }
-
-  // 1. 停掉可能正在跑的应急实例（不需要的话忽略失败）
-  const rescueScript = join(dataDir, 'bin', 'rescue.mjs')
-  if (existsSync(rescueScript)) run(`"${process.execPath}" "${rescueScript}" stop`)
-
-  // 2. 删除计划任务
-  run(`schtasks /Delete /TN "${TASK_NAME}" /F`)
-
-  // 3. 删除桌面快捷方式
-  const ps = `
-$desktop = [Environment]::GetFolderPath('Desktop')
-$lnk = Join-Path $desktop 'DSH 应急版.lnk'
-if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force; '已删除桌面快捷方式' }
+  Unregister-ScheduledTask -InputObject $task -Confirm:$false -ErrorAction Stop
+  if (Get-ScheduledTask -TaskPath '\' | Where-Object { $_.TaskName -eq $name }) { throw 'Task still exists' }
+}
 `
-  spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { stdio: 'inherit' })
+const removeShortcut = `
+$ErrorActionPreference = 'Stop'
+$lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'DSH 应急版.lnk'
+if (Test-Path -LiteralPath $lnk) {
+  $shell = New-Object -ComObject WScript.Shell
+  if ($shell.CreateShortcut($lnk).TargetPath -ne $env:RESCUE_CMD) { throw 'Unrecognized shortcut target' }
+  Remove-Item -LiteralPath $lnk -Force -ErrorAction Stop
+  if (Test-Path -LiteralPath $lnk) { throw 'Shortcut still exists' }
+}
+`
 
-  // 4. 可选：按安装清单删除
-  if (purge) {
-    try {
-      const result = purgeFromManifest(dataDir)
-      console.log(`[rescue] 已按清单删除：${result.removed.join(', ') || '（无）'}`)
-      if (result.skipped.length > 0) console.log(`[rescue] 跳过未知条目：${result.skipped.join(', ')}`)
-      const remaining = existsSync(dataDir) ? readdirSync(dataDir) : []
-      if (remaining.length === 0) {
-        try { rmSync(dataDir, { recursive: false }) } catch { /* 目录非空或仍被占用 */ }
-      } else {
-        console.log(`[rescue] 目录中还有未在清单内的文件，已保留目录：${remaining.join(', ')}`)
-      }
-    } catch (error) {
-      console.error(`[rescue] ${error?.message ?? error}`)
-      process.exit(1)
-    }
-  } else {
-    console.log(`[rescue] 保留目录 ${dataDir}（加 --purge 可按安装清单删除）`)
+export function uninstall({ dataDir, dshHome, purge = false, run = spawnSync }) {
+  dataDir = resolve(dataDir)
+  if (!isSafeInstallPath(dataDir) || !isSafeInstallPath(realpathSync(dataDir)) || lstatSync(dataDir).isSymbolicLink()) {
+    throw new Error('拒绝清理受保护的路径或目录链接')
   }
-
-  // 5. 指向该安装的 pointer 文件
+  const manifest = readManifest(dataDir)
+  if (purge && !manifest) throw new Error('缺少有效安装清单，拒绝清理')
+  if (!manifest && !existsSync(join(dataDir, 'bin', 'rescue.mjs'))) throw new Error('未找到应急版安装')
+  const watcher = join(dataDir, 'watch.pid')
+  if (existsSync(watcher)) {
+    const pid = Number(readFileSync(watcher, 'utf8').trim())
+    if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('无法确认 watch 状态')
+    try { process.kill(pid, 0); throw new Error('请先退出正在运行的 watch 守护进程') }
+    catch (error) { if (error.code !== 'ESRCH') throw error }
+  }
+  const env = {
+    ...process.env, DSH_RESCUE_HOME: dataDir, DSH_HOME: dshHome, RESCUE_TASK: TASK_NAME,
+    RESCUE_VBS: join(dataDir, 'bin', 'reap.vbs'), RESCUE_CMD: join(dataDir, 'bin', '打开应急版.cmd'),
+  }
+  function check(label, file, args) {
+    const result = run(file, args, { env, stdio: 'inherit', windowsHide: true, timeout: 180000 })
+    if (result?.error || result?.status !== 0 || result?.signal) {
+      throw new Error(label + '失败，未执行文件清理。请处理上述错误后重试')
+    }
+  }
+  // Use this distribution's verifier even when removing a previous release.
+  const controller = fileURLToPath(new URL('./runtime/rescue.mjs', import.meta.url))
+  check('停止应急实例', process.execPath, [controller, 'stop'])
+  const ps = ['-NoProfile', '-NonInteractive', '-Command']
+  check('移除计划任务', 'powershell.exe', [...ps, removeTask])
+  check('移除快捷方式', 'powershell.exe', [...ps, removeShortcut])
+  if (existsSync(join(dataDir, 'start.lock')) || existsSync(join(dataDir, 'state.json'))) {
+    throw new Error('发现启动锁或未清除的进程状态，拒绝清理')
+  }
   const pointer = join(dshHome, POINTER_NAME)
-  try {
-    if (existsSync(pointer) && readFileSync(pointer, 'utf8').trim() === dataDir) rmSync(pointer, { force: true })
-  } catch { /* 忽略 */ }
+  const ownsPointer = readPointer(dshHome) === dataDir
+  let result
+  if (purge) {
+    result = purgeFromManifest(dataDir)
+    if (!readdirSync(dataDir).length) rmdirSync(dataDir)
+  }
+  if (ownsPointer) rmSync(pointer, { force: true })
+  return result
+}
 
-  console.log(`[rescue] 另外请在 DSH 的插件页停用/移除「应急版入口」；不需要时也可以删除 %USERPROFILE%\\.dsh\\profiles\\rescue 配置档。`)
+function main() {
+  const args = process.argv.slice(2)
+  const index = args.indexOf('--data-dir')
+  if (index >= 0 && (!args[index + 1] || args[index + 1].startsWith('--'))) throw new Error('请指定 --data-dir 路径')
+  const dshHome = process.env.DSH_HOME ? resolve(process.env.DSH_HOME) : join(homedir(), '.dsh')
+  const dataDir = resolve(index >= 0 ? args[index + 1] : (readPointer(dshHome)
+    ?? join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'DshRescue')))
+  console.log(`[rescue] 应急版目录：${dataDir}`)
+  const result = uninstall({ dataDir, dshHome, purge: args.includes('--purge') })
+  if (result) {
+    console.log(`[rescue] 已按清单删除 ${result.removed.join(', ')}`)
+    if (result.skipped.length) console.log(`[rescue] 跳过未知条目 ${result.skipped.join(', ')}`)
+  } else console.log('[rescue] 已保留安装目录')
+  console.log('[rescue] 请在 DSH 的插件页停用「应急版入口」。rescue 配置档已保留。')
 }
 
 export { MANIFEST_NAME, POINTER_NAME, TASK_NAME }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  main()
+  try { main() } catch (error) {
+    console.error('[rescue] 卸载未完成，' + error.message)
+    process.exitCode = 1
+  }
 }

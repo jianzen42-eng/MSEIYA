@@ -1,25 +1,12 @@
-/**
- * Browser half of the rescue guard: heartbeats while the page is open and
- * sends a bye beacon when the tab is hidden/closed so the Host can exit.
- * The client id lives in sessionStorage, so reloading the same tab reuses it.
- */
+/** A fresh page id prevents delayed beacons and cloned tabs from removing a live page. */
 window.__ModuleLoader__.load({
   id: '@local/dsh-rescue-guard',
   factory() {
     return {
       inject: [],
       apply(ctx) {
-        let id = ''
-        try {
-          const existing = window.sessionStorage.getItem('dsh-rescue-guard-id')
-          if (existing) id = existing
-        } catch { /* sessionStorage 不可用 */ }
-        if (!id) {
-          id = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
-            ? crypto.randomUUID()
-            : `c${Date.now()}${Math.random().toString(36).slice(2)}`
-          try { window.sessionStorage.setItem('dsh-rescue-guard-id', id) } catch { /* 忽略 */ }
-        }
+        const id = globalThis.crypto?.randomUUID?.()
+          ?? `c${Date.now()}${Math.random().toString(36).slice(2)}`
         let disposed = false
 
         const ping = () => {
@@ -34,12 +21,12 @@ window.__ModuleLoader__.load({
           disposed = true
           clearInterval(timer)
           window.removeEventListener('pagehide', bye)
-          window.removeEventListener('beforeunload', bye)
+          window.removeEventListener('pageshow', ping)
         }
 
         const timer = setInterval(ping, 5000)
         window.addEventListener('pagehide', bye)
-        window.addEventListener('beforeunload', bye)
+        window.addEventListener('pageshow', ping)
         ping()
 
         if (ctx && typeof ctx.effect === 'function') ctx.effect(() => cleanup)

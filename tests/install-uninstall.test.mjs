@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import {
   RECOMMENDED_DSH_VERSION, compareVersions, isSafeInstallPath, looksLikeRescueDir, parseVersion, satisfiesNode,
 } from '../install.mjs'
-import { readManifest, purgeFromManifest } from '../uninstall.mjs'
+import { readManifest, purgeFromManifest, uninstall } from '../uninstall.mjs'
 
 test('recommended dsh version is pinned (not latest)', () => {
   assert.equal(RECOMMENDED_DSH_VERSION, '0.2.2-rc.3')
@@ -78,4 +78,44 @@ test('purgeFromManifest refuses when the install manifest is missing', () => {
     assert.throws(() => purgeFromManifest(dataDir), /安装清单/)
     assert.equal(existsSync(join(dataDir, 'important.txt')), true)
   } finally { rmSync(dataDir, { recursive: true, force: true }) }
+})
+
+for (const failedStep of [1, 2, 3]) {
+  test('uninstaller fails closed before purge at step ' + failedStep, () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rescue-uninstall-'))
+    try {
+      const dshHome = join(dir, 'home')
+      mkdirSync(dshHome)
+      mkdirSync(join(dir, 'bin'))
+      writeFileSync(join(dir, 'bin', 'rescue.mjs'), 'preserve')
+      writeFileSync(join(dshHome, 'rescue-home'), dir)
+      writeFileSync(join(dir, '.dsh-rescue-install.json'), JSON.stringify({ schema: 1, name: 'dsh-rescue', entries: ['bin'] }))
+      let calls = 0
+      const run = (_exe, _args, options) => {
+        assert.equal(options.env.DSH_RESCUE_HOME, dir)
+        return ++calls === failedStep ? { status: 1 } : { status: 0 }
+      }
+      assert.throws(() => uninstall({ dataDir: dir, dshHome, purge: true, run }), /未执行文件清理/)
+      assert.equal(calls, failedStep)
+      for (const file of ['bin/rescue.mjs', 'home/rescue-home', '.dsh-rescue-install.json']) {
+        assert.ok(existsSync(join(dir, file)))
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+}
+
+test('successfully verified uninstall removes only recorded files and its own pointer', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rescue-uninstall-'))
+  try {
+    const dshHome = join(dir, 'home')
+    mkdirSync(dshHome)
+    mkdirSync(join(dir, 'bin'))
+    writeFileSync(join(dshHome, 'rescue-home'), dir)
+    writeFileSync(join(dir, 'notes.txt'), 'keep')
+    writeFileSync(join(dir, '.dsh-rescue-install.json'), JSON.stringify({ schema: 1, name: 'dsh-rescue', entries: ['bin'] }))
+    const result = uninstall({ dataDir: dir, dshHome, purge: true, run: () => ({ status: 0 }) })
+    assert.deepEqual(result.removed, ['bin'])
+    assert.equal(existsSync(join(dshHome, 'rescue-home')), false)
+    assert.equal(existsSync(join(dir, 'notes.txt')), true)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })

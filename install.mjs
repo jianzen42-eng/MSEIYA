@@ -17,8 +17,9 @@
  * It never touches the desktop app's own install directory or the desktop profile.
  */
 import { spawnSync } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
 import {
-  cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync,
+  cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { homedir, platform } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -156,8 +157,7 @@ function copyScript(repo, sourceName, targetPath) {
   const source = join(repo, 'runtime', sourceName)
   if (!existsSync(source)) fail(`找不到 ${source}`)
   const text = readFileSync(source, 'utf8')
-  const normalized = sourceName.endsWith('.mjs') ? text.replace(/\r\n/g, '\n') : normalizeLineEndings(text)
-  writeFileSync(targetPath, normalized, 'utf8')
+  writeFileSync(targetPath, normalizeLineEndings(text), 'utf8')
 }
 
 function installCli(ctx) {
@@ -204,19 +204,89 @@ function checkNodeCompatibility(cliDir) {
   log(`Node.js ${process.versions.node} 满足该 dsh 版本要求（${required}）。`)
 }
 
-function installRuntime(ctx) {
+// The 1.1.0 installer only overwrites names it knows. Keep the installed layout
+// compatible with it, without making the controller import the desktop Host.
+export function runtimeEntries(repo = REPO) {
+  const source = (...parts) => readFileSync(join(repo, ...parts), 'utf8').replaceAll('\r\n', '\n')
+  const helper = source('plugin', 'browser.mjs')
+  const header = "import { spawn } from 'node:child_process'\n"
+  if (!helper.startsWith(header)) throw new Error('浏览器模块结构不符，安装已中止')
+  const functions = helper.slice(header.length).trim()
+    .replace(/^export function localEntry\(/m, 'function localEntry(')
+    .replace(/^export async function openBrowser\(/m, 'async function openBrowser(')
+  if (!/^function localEntry\(/m.test(functions) || !/^async function openBrowser\(/m.test(functions)
+      || /^(?:import|export) /m.test(functions)) throw new Error('浏览器模块不完整，安装已中止')
+  const build = (text, path) => {
+    const target = "import { localEntry, openBrowser } from '" + path + "'\n"
+    if (text.split(target).length !== 2 || !/^import \{ spawn[, }]/m.test(text)) {
+      throw new Error('入口脚本结构不符，安装已中止')
+    }
+    // Append declarations at module scope. Both entry points already import spawn.
+    const output = text.replace(target, '').trimEnd() + '\n\n' + functions + '\n'
+    const syntax = spawnSync(process.execPath, ['--input-type=module', '--check'], {
+      input: output, encoding: 'utf8', windowsHide: true, timeout: 15000,
+    })
+    if (syntax.status !== 0) throw new Error('安装入口语法检查失败，安装已中止')
+    return output
+  }
+  return {
+    controller: build(source('runtime', 'rescue.mjs'), '../plugin/browser.mjs'),
+    desktop: build(source('plugin', 'index.js'), './browser.mjs'),
+  }
+}
+
+function replaceEntry(file, text) {
+  const tmp = file + '.' + randomUUID() + '.tmp'
+  try {
+    writeFileSync(tmp, text, { flag: 'wx' })
+    renameSync(tmp, file)
+  } finally { rmSync(tmp, { force: true }) }
+}
+
+// Only remove the exact rc.1 helper (LF or CRLF) in an existing managed
+// installation. Never derive a deletion path from a manifest or scan for extras.
+const RC1_BROWSER = new Set([
+  '30fedc97e88a5558d24bf1b2f5db6627af5aaa31799bf07024224302a8aab07a',
+  'faf598018aec017e7457be2cf2248981a0cc7dd659939056f814a446ce912115',
+])
+
+function ownedBrowser(dataDir) {
+  const plugin = join(dataDir, 'plugin')
+  const file = join(plugin, 'browser.mjs')
+  const manifest = join(dataDir, MANIFEST_NAME)
+  try {
+    if (!lstatSync(dataDir).isDirectory() || !lstatSync(plugin).isDirectory() || !lstatSync(manifest).isFile()) return false
+    const info = lstatSync(file)
+    if (!info.isFile() || info.nlink !== 1 || info.size > 4096) return false
+    const meta = JSON.parse(readFileSync(manifest, 'utf8'))
+    return meta.schema === 1 && meta.name === 'dsh-rescue' && Array.isArray(meta.entries)
+      && meta.entries.includes('plugin') && RC1_BROWSER.has(createHash('sha256').update(readFileSync(file)).digest('hex'))
+  } catch { return false }
+}
+
+export function installRuntime(ctx) {
   log('复制运行脚本…')
+  const { controller, desktop } = runtimeEntries(ctx.repo)
+  for (const dir of [ctx.dataDir, ctx.binDir, ctx.desktopPlugin, ctx.guardPlugin]) {
+    const info = lstatSync(dir, { throwIfNoEntry: false })
+    if (info && !info.isDirectory()) throw new Error('安装目录不是普通目录，已停止复制')
+  }
+  const clean = ownedBrowser(ctx.dataDir)
   mkdirSync(ctx.binDir, { recursive: true })
-  copyScript(ctx.repo, 'rescue.mjs', join(ctx.binDir, 'rescue.mjs'))
+  replaceEntry(join(ctx.binDir, 'rescue.mjs'), controller)
   copyScript(ctx.repo, '打开应急版.cmd', ctx.launchCmd)
   copyScript(ctx.repo, 'reap.vbs', ctx.reapVbs)
-  log(`复制插件到 ${ctx.desktopPlugin} 和 ${ctx.guardPlugin} …`)
-  for (const [source, target] of [['plugin', ctx.desktopPlugin], ['guard-plugin', ctx.guardPlugin]]) {
-    const from = join(ctx.repo, source)
-    if (!existsSync(from)) fail(`找不到 ${from}`)
-    // 覆盖文件而不是整目录删除：保留插件目录里已装好的 node_modules。
-    mkdirSync(target, { recursive: true })
-    cpSync(from, target, { recursive: true, force: true })
+  mkdirSync(ctx.desktopPlugin, { recursive: true })
+  const pluginSource = join(ctx.repo, 'plugin')
+  for (const name of readdirSync(pluginSource)) {
+    if (name === 'index.js' || name === 'browser.mjs') continue
+    cpSync(join(pluginSource, name), join(ctx.desktopPlugin, name), { recursive: true, force: true })
+  }
+  replaceEntry(join(ctx.desktopPlugin, 'index.js'), desktop)
+  cpSync(join(ctx.repo, 'guard-plugin'), ctx.guardPlugin, { recursive: true, force: true })
+  // Keep rc.1 intact until both replacements have succeeded.
+  if (clean && ownedBrowser(ctx.dataDir)) {
+    unlinkSync(join(ctx.dataDir, 'plugin', 'browser.mjs'))
   }
 }
 
